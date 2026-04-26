@@ -448,7 +448,12 @@ class HoudiniConnection:
                 logger.error(f"Error disconnecting from Houdini: {str(e)}")
             self.sock = None
 
-    def send_command(self, cmd_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+    # Default per-call timeout in seconds. Render tools can blow past this
+    # legitimately on Karma CPU; callers can pass timeout=N to override.
+    DEFAULT_TIMEOUT_SEC = 10.0
+
+    def send_command(self, cmd_type: str, params: Dict[str, Any] = None,
+                     timeout: float = None) -> Dict[str, Any]:
         """
         Send a JSON command to Houdini's server and wait for the JSON response.
         Returns the parsed Python dict (e.g. {"status": "success", "result": {...}})
@@ -460,12 +465,20 @@ class HoudiniConnection:
         sessions coexist without one bridge's persistent connection
         starving the others' probes. Adds ~1-3ms per call vs. the old
         cached-socket path; a tiny price for the architectural fix.
+
+        timeout: per-call override (seconds). Defaults to DEFAULT_TIMEOUT_SEC.
         """
+        effective_timeout = timeout if timeout is not None else self.DEFAULT_TIMEOUT_SEC
+
         if not self.connect():
             # Instead of raising, return an error dict consistent with API errors
-            error_msg = f"Could not connect to Houdini on {self.host}:{self.port}."
+            error_msg = (
+                f"Could not connect to Houdini on {self.host}:{self.port}. "
+                f"The Houdini bridge may not be running. Verify with "
+                f"workshop_upstream_status, or check that Houdini is open with "
+                f"the mcp-houdini plugin loaded."
+            )
             logger.error(error_msg)
-            # Return structure similar to API failures
             return {"status": "error", "message": error_msg, "origin": "mcp_server_connection"}
 
         command = {"type": cmd_type, "params": params or {}}
@@ -477,12 +490,12 @@ class HoudiniConnection:
             logger.info(f"Sent command to Houdini: {command}")
 
             # Read response. We'll accumulate chunks until we can parse a full JSON.
-            self.sock.settimeout(10.0)
+            self.sock.settimeout(effective_timeout)
             buffer = b""
             start_time = asyncio.get_event_loop().time()
             while True:
-                if asyncio.get_event_loop().time() - start_time > 10.0:
-                    raise socket.timeout("Timeout waiting for Houdini response")
+                if asyncio.get_event_loop().time() - start_time > effective_timeout:
+                    raise socket.timeout(f"Timeout waiting for Houdini response after {effective_timeout:.1f}s")
 
                 chunk = self.sock.recv(8192)
                 if not chunk:
@@ -507,7 +520,37 @@ class HoudiniConnection:
                     raise ValueError("Received non-UTF-8 data from Houdini")
 
         except socket.timeout:
-            error_msg = "Timeout receiving data from Houdini."
+            # On timeout, probe whether Houdini is alive at all by attempting
+            # a quick reconnect. This disambiguates "Houdini died mid-call"
+            # from "command is just slow."
+            still_alive = False
+            try:
+                probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                probe_sock.settimeout(2.0)
+                probe_sock.connect((self.host, self.port))
+                probe_sock.close()
+                still_alive = True
+            except Exception:
+                still_alive = False
+
+            if still_alive:
+                error_msg = (
+                    f"Timeout receiving data from Houdini after {effective_timeout:.1f}s. "
+                    f"Houdini's bridge port {self.port} is still accepting connections, so "
+                    f"the command is likely just slow (e.g. Karma render, large boolean). "
+                    f"Consider passing a higher timeout, or break the work into smaller "
+                    f"steps. If the operation is a render, switch to render_engine='karma' "
+                    f"+ karma_engine='cpu' (OpenGL crashes Houdini on Apple Silicon)."
+                )
+            else:
+                error_msg = (
+                    f"Timeout after {effective_timeout:.1f}s AND port {self.port} is no "
+                    f"longer accepting connections — Houdini likely died (often: OpenGL "
+                    f"render crash on Apple Silicon, or an execute_code unhandled exception "
+                    f"that took down the GUI). launchd should respawn Houdini empty. "
+                    f"Verify with workshop_upstream_status; reload .hip from the active "
+                    f"project's saves/ if you had checkpointed."
+                )
             logger.error(error_msg)
             return {"status": "error", "message": error_msg, "origin": "mcp_server_send_command_timeout"}
         except Exception as e:
@@ -672,10 +715,20 @@ def houdini_render_single_view(ctx: Context,
                        orthographic: bool = False,
                        rotation: List[float] = [0, 90, 0],
                        render_path: str = "C:/temp/",
-                       render_engine: str = "opengl",
+                       render_engine: str = "karma",
                        karma_engine: str = "cpu") -> str:
     """
     Render a single view inside Houdini and return the rendered image path.
+
+    render_engine choices:
+      - "karma" (default) — Karma CPU. Reliable on all platforms.
+      - "mantra" — legacy CPU renderer. Slower; rarely needed today.
+      - "opengl" — viewport-style preview. **Crashes Houdini on Apple
+        Silicon** with "OpenGL Fatal Error: not able to run OpenGL
+        3.3" — wipes the live session. Only safe on Linux/Windows.
+
+    karma_engine: "cpu" (default; only option on Mac) or "xpu"
+    (NVIDIA-only; degenerates to CPU on non-NVIDIA hosts).
     """
     try:
         conn = get_houdini_connection()
@@ -699,10 +752,19 @@ def houdini_render_single_view(ctx: Context,
 @mcp.tool()
 def houdini_render_quad_views(ctx: Context,
                       render_path: str = "C:/temp/",
-                      render_engine: str = "opengl",
+                      render_engine: str = "karma",
                       karma_engine: str = "cpu") -> str:
     """
-    Render 4 canonical views from Houdini and return the image paths.
+    Render 4 canonical views (front / left / top / perspective) from
+    Houdini and return the image paths.
+
+    Output filenames are hardcoded by the bridge:
+        MCP_CPU_KARMA_{front,left,top,perspective}_ortho.jpg
+        MCP_OGL_RENDER_{front,left,top,perspective}_ortho.jpg
+    Pass render_path with a trailing slash; files land directly there.
+
+    See houdini_render_single_view for render_engine warnings —
+    OpenGL crashes Houdini on Apple Silicon. Default karma+cpu is safe.
     """
     try:
         conn = get_houdini_connection()
@@ -725,10 +787,13 @@ def houdini_render_quad_views(ctx: Context,
 def houdini_render_specific_camera(ctx: Context,
                            camera_path: str,
                            render_path: str = "C:/temp/",
-                           render_engine: str = "opengl",
+                           render_engine: str = "karma",
                            karma_engine: str = "cpu") -> str:
     """
     Render from a specific camera path in the Houdini scene.
+
+    See houdini_render_single_view for render_engine warnings —
+    OpenGL crashes Houdini on Apple Silicon. Default karma+cpu is safe.
     """
     try:
         conn = get_houdini_connection()
@@ -932,7 +997,16 @@ def houdini_node_set_parm(ctx: Context, path: str, name: str, value: Any) -> str
     Args:
         path: full node path, e.g. "/obj/geo1/box1"
         name: parameter name, e.g. "sizex"
-        value: int / float / str / list-of-3-floats (auto-handled by Houdini's parm.set)
+        value: int / float / str / list-of-3-floats (auto-handled by Houdini's parm.set).
+
+    Multi-line strings (e.g. the `python` parameter on a Python SOP) are
+    accepted as-is — pass the raw multi-line code; the bridge does no
+    transformation. For convenience, prefer `houdini_python_sop_set_code`
+    which takes care of cook-and-error-report.
+
+    Multi-component parms (Box `size`, `t`) take a list/tuple of values.
+    For HScript expressions (channel references like `ch("../bezel")`),
+    use `houdini_node_set_parm_expression` instead.
     """
     try:
         conn = get_houdini_connection()
@@ -1101,18 +1175,33 @@ def houdini_load_hip(ctx: Context, path: str) -> str:
         return f"Server Error in load_hip: {str(e)}"
 
 
+def _resolve_node_path(path: str = None, node_path: str = None, tool: str = "tool") -> str:
+    """
+    Convention helper: every single-node tool accepts either `path` (preferred)
+    or `node_path` (legacy alias). Returns the resolved value or raises with
+    a clear error message naming the tool.
+    """
+    actual = path or node_path
+    if not actual:
+        raise ValueError(f"{tool}: must supply `path` (preferred) or `node_path`")
+    return actual
+
+
 @mcp.tool()
-def houdini_geometry_stats(ctx: Context, node_path: str) -> str:
+def houdini_geometry_stats(ctx: Context, path: str = None, node_path: str = None) -> str:
     """
     Cook a SOP and return point/prim/vertex counts, attribute and group lists,
     plus any cook errors/warnings. Forces a cook.
 
     Args:
-        node_path: SOP node path
+        path: SOP node path (preferred argument name; standard across single-
+            node tools)
+        node_path: legacy alias for `path`. Deprecated; prefer `path`.
     """
     try:
+        resolved = _resolve_node_path(path, node_path, "geometry_stats")
         conn = get_houdini_connection()
-        response = conn.send_command("geometry_stats", {"node_path": node_path})
+        response = conn.send_command("geometry_stats", {"node_path": resolved})
         return _wrap_response(response, "geometry_stats")
     except ConnectionError as e:
         return f"Connection Error in geometry_stats: {str(e)}"
@@ -1124,9 +1213,10 @@ def houdini_geometry_stats(ctx: Context, node_path: str) -> str:
 @mcp.tool()
 def houdini_hda_create_from_subnet(
     ctx: Context,
-    node_path: str,
     library_path: str,
     name: str,
+    path: str = None,
+    node_path: str = None,
     namespace: str = None,
     version: str = "1.0",
     label: str = None,
@@ -1139,19 +1229,31 @@ def houdini_hda_create_from_subnet(
     Indie license forces .hdanc extension on library_path.
 
     Args:
-        node_path: path to the subnet to promote
+        path: path to the subnet to promote (preferred). Pass either `path`
+            or the legacy `node_path` alias.
+        node_path: legacy alias for `path`. Deprecated; prefer `path`.
         library_path: where to write the HDA library file (e.g. "$HIP/hdas/foo.hdanc")
         name: asset basename
         namespace: optional namespace (e.g. "shane", "acme")
-        version: version string (default "1.0")
+        version: version string (default "1.0"). **Use unambiguous strings**
+            like "v1" or "1.0.0" — bare numeric strings ("1.0") get JSON-coerced
+            to floats and rejected by the Pydantic schema layer.
         label: human-friendly label (default: title-cased name)
         min_inputs: minimum input count (default 0)
         max_inputs: maximum input count (default 4)
+
+    After promotion, edit the parm interface via
+    `houdini_hda_set_parm_interface` (which writes to the HDA *definition*).
+    Avoid `Node.setParmTemplateGroup` from execute_code: it modifies only
+    the in-memory instance, and `definition.save()` afterwards is a silent
+    no-op for the type interface — the parms appear locally but vanish on
+    library round-trip.
     """
     try:
+        resolved = _resolve_node_path(path, node_path, "hda_create_from_subnet")
         conn = get_houdini_connection()
         params = {
-            "node_path": node_path,
+            "node_path": resolved,
             "library_path": library_path,
             "name": name,
             "version": version,
@@ -1172,17 +1274,19 @@ def houdini_hda_create_from_subnet(
 
 
 @mcp.tool()
-def houdini_hda_save(ctx: Context, node_path: str) -> str:
+def houdini_hda_save(ctx: Context, path: str = None, node_path: str = None) -> str:
     """
     Save an HDA instance's current definition back to its library file on disk.
     Required after modifying the HDA's internal network or parameter interface.
 
     Args:
-        node_path: path to an HDA instance
+        path: path to an HDA instance (preferred)
+        node_path: legacy alias for `path`. Deprecated; prefer `path`.
     """
     try:
+        resolved = _resolve_node_path(path, node_path, "hda_save")
         conn = get_houdini_connection()
-        response = conn.send_command("hda_save", {"node_path": node_path})
+        response = conn.send_command("hda_save", {"node_path": resolved})
         return _wrap_response(response, "hda_save")
     except ConnectionError as e:
         return f"Connection Error in hda_save: {str(e)}"
@@ -1212,11 +1316,26 @@ def houdini_hda_install(ctx: Context, library_path: str) -> str:
 
 
 @mcp.tool()
-def houdini_hda_inspect(ctx: Context, library_path: str, include_parms: bool = True) -> str:
+def houdini_hda_inspect(
+    ctx: Context,
+    library_path: str,
+    include_parms: bool = True,
+    include_internal_network: bool = False,
+    include_section_contents: bool = False,
+) -> str:
     """
-    Read an HDA library's definitions without installing. Returns each
-    definition's name, category, version, input bounds, parameter interface
-    tree (when include_parms=True), and section names.
+    Read an HDA library's definitions without installing (no side effects on
+    the current session's node-type registry).
+
+    Returns each definition's name, category, version, input bounds, plus:
+      - parameter interface tree (when include_parms=True; default on)
+      - internal node network (when include_internal_network=True): the SOPs
+        inside the HDA's locked body, as a tree of {path, type, parm_overrides}.
+        Equivalent to allowEditingOfContents() + recursive children() walk.
+      - section contents (when include_section_contents=True): full bodies of
+        PythonModule, OnCreated, OnLoaded, Help, etc. Section names are always
+        included; this flag adds their text. Useful for verifying callback
+        code persisted correctly.
 
     Use after authoring an HDA to validate the result matches the spec
     (round-trip pattern from card 35).
@@ -1224,12 +1343,16 @@ def houdini_hda_inspect(ctx: Context, library_path: str, include_parms: bool = T
     Args:
         library_path: path to .hda / .hdanc / .hdalc file
         include_parms: include the full parm template tree (default True)
+        include_internal_network: include the HDA's contained SOP tree (default False — large)
+        include_section_contents: include text of all sections (default False — large)
     """
     try:
         conn = get_houdini_connection()
         response = conn.send_command("hda_inspect", {
             "library_path": library_path,
             "include_parms": include_parms,
+            "include_internal_network": include_internal_network,
+            "include_section_contents": include_section_contents,
         })
         return _wrap_response(response, "hda_inspect")
     except ConnectionError as e:
@@ -1240,23 +1363,405 @@ def houdini_hda_inspect(ctx: Context, library_path: str, include_parms: bool = T
 
 
 @mcp.tool()
-def houdini_viewport_frame_node(ctx: Context, node_path: str) -> str:
+def houdini_viewport_frame_node(ctx: Context, path: str = None, node_path: str = None) -> str:
     """
     Frame the Scene Viewer viewport on a node's geometry. Useful before
     calling a render tool to take a previewing screenshot.
 
     Args:
-        node_path: SOP / OBJ node path
+        path: SOP / OBJ node path (preferred)
+        node_path: legacy alias for `path`. Deprecated; prefer `path`.
     """
     try:
+        resolved = _resolve_node_path(path, node_path, "viewport_frame_node")
         conn = get_houdini_connection()
-        response = conn.send_command("viewport_frame_node", {"node_path": node_path})
+        response = conn.send_command("viewport_frame_node", {"node_path": resolved})
         return _wrap_response(response, "viewport_frame_node")
     except ConnectionError as e:
         return f"Connection Error in viewport_frame_node: {str(e)}"
     except Exception as e:
         logger.error(f"Unexpected error in houdini_viewport_frame_node: {str(e)}", exc_info=True)
         return f"Server Error in viewport_frame_node: {str(e)}"
+
+
+# -------------------------------------------------------------------
+# HDA parm-interface authoring + instance creation (don/fixes 2026-04-26)
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def houdini_hda_set_parm_interface(
+    ctx: Context,
+    parms: List[Dict[str, Any]],
+    path: str = None,
+    node_path: str = None,
+    save: bool = True,
+) -> str:
+    """
+    Apply a parm-tree spec to an HDA's *type definition* (not the instance).
+
+    This is the safe way to author or replace an HDA's parameter interface
+    programmatically — it always writes to the definition, avoiding the
+    `Node.setParmTemplateGroup` foot-gun (which silently fails to persist
+    the type interface). Replaces all top-level templates with the spec.
+
+    Args:
+        path: path to an HDA instance (preferred name; legacy alias node_path)
+        node_path: legacy alias for `path`
+        parms: list of parm spec dicts. Each spec has at minimum
+            {"type", "name"}. Common types:
+
+              folder:    {type, name, label, folder_type, children[]}
+                         folder_type ∈ tabs (default) | simple | collapsible
+                                       | border | radiobuttons
+                                       | multiparm_block | scrolling_multiparm_block
+                                       | tabbed_multiparm_block
+              float:     {type, name, label, components?, default, min, max,
+                          min_is_strict, max_is_strict}
+              int:       {type, name, label, components?, default, min, max}
+              string:    {type, name, label, components?, default,
+                          string_type ∈ regular | file_reference | node_reference}
+              toggle:    {type, name, label, default}
+              menu:      {type, name, label, items[], labels[], default}
+              button:    {type, name, label, callback?, callback_language?}
+              color:     {type, name, label, default[3]} — vec3 RGBA shorthand
+              vector3:   {type, name, label, default[3], min, max} — XYZ-named
+              ramp:      {type, name, label, ramp_type ∈ float|color,
+                          default_points, default_basis ∈ linear|...}
+              separator: {type, name}
+              label:     {type, name, label}
+
+            All accept optional: help (str), tags (dict), disable_when (str),
+            hide_when (str).
+
+        save: if True (default), persist the library file to disk after
+            applying. Set False to author-and-test without disk side effects.
+
+    Returns: post-save introspection — library path, type name, top-level
+    count, and the actual parm tree (for spec→assertion validation).
+
+    Example spec for a four-tab interface:
+        [
+          {"type": "folder", "name": "geom", "label": "Geometry", "folder_type": "tabs",
+           "children": [
+             {"type": "float", "name": "size", "label": "Size", "default": 1.5,
+              "min": 0.1, "max": 10.0, "tags": {"units": "mm"}},
+             {"type": "color", "name": "tint", "label": "Tint", "default": [1,1,1]}
+           ]},
+          {"type": "folder", "name": "layout", "label": "Layout", "folder_type": "tabs",
+           "children": [
+             {"type": "menu", "name": "preset", "label": "Preset",
+              "items": ["a", "b"], "labels": ["A", "B"], "default": 0}
+           ]}
+        ]
+    """
+    try:
+        resolved = _resolve_node_path(path, node_path, "hda_set_parm_interface")
+        conn = get_houdini_connection()
+        response = conn.send_command("hda_set_parm_interface", {
+            "node_path": resolved,
+            "parms": parms,
+            "save": save,
+        })
+        return _wrap_response(response, "hda_set_parm_interface")
+    except ConnectionError as e:
+        return f"Connection Error in hda_set_parm_interface: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_hda_set_parm_interface: {str(e)}", exc_info=True)
+        return f"Server Error in hda_set_parm_interface: {str(e)}"
+
+
+@mcp.tool()
+def houdini_hda_create_instance(
+    ctx: Context,
+    type_name: str,
+    parent_path: str = "/obj",
+    name: str = None,
+) -> str:
+    """
+    Drop a fresh instance of an installed HDA into a parent node.
+
+    Force-cooks the new instance and reports any errors/warnings — useful
+    for the round-trip "does the HDA actually produce geometry?" test.
+
+    Args:
+        type_name: the HDA's namespaced type name (e.g.
+            "shane::keyboard_generator::v1"). Must already be installed
+            via houdini_hda_install.
+        parent_path: path to the parent node. SOP-context HDAs need a
+            Geometry-node parent; OBJ HDAs use /obj directly.
+        name: optional instance name. Houdini auto-suffixes if there's
+            a collision.
+    """
+    try:
+        conn = get_houdini_connection()
+        params = {"type_name": type_name, "parent_path": parent_path}
+        if name:
+            params["name"] = name
+        response = conn.send_command("hda_create_instance", params)
+        return _wrap_response(response, "hda_create_instance")
+    except ConnectionError as e:
+        return f"Connection Error in hda_create_instance: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_hda_create_instance: {str(e)}", exc_info=True)
+        return f"Server Error in hda_create_instance: {str(e)}"
+
+
+# -------------------------------------------------------------------
+# Python SOP code + channel-reference expressions (don/fixes 2026-04-26)
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def houdini_python_sop_set_code(
+    ctx: Context,
+    code: str,
+    path: str = None,
+    node_path: str = None,
+    cook: bool = True,
+) -> str:
+    """
+    Set the `python` parameter on a Python SOP. Optionally force-cook and
+    report errors plus point/prim counts.
+
+    Args:
+        path: Python SOP node path (preferred)
+        node_path: legacy alias for `path`
+        code: multi-line Python source. Pass raw — bridge does no escape
+            transformation. Standard idiom:
+
+                node = hou.pwd()
+                geo = node.geometry()
+                geo.clear()
+                # ... build geometry ...
+
+        cook: if True (default), force-cook after set; returns errors,
+            warnings, and point/prim counts.
+    """
+    try:
+        resolved = _resolve_node_path(path, node_path, "python_sop_set_code")
+        conn = get_houdini_connection()
+        response = conn.send_command("python_sop_set_code", {
+            "path": resolved, "code": code, "cook": cook,
+        })
+        return _wrap_response(response, "python_sop_set_code")
+    except ConnectionError as e:
+        return f"Connection Error in python_sop_set_code: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_python_sop_set_code: {str(e)}", exc_info=True)
+        return f"Server Error in python_sop_set_code: {str(e)}"
+
+
+@mcp.tool()
+def houdini_node_set_parm_expression(
+    ctx: Context,
+    name: str,
+    expression: str,
+    path: str = None,
+    node_path: str = None,
+    language: str = "hscript",
+) -> str:
+    """
+    Set a parameter to a reference expression rather than a literal value.
+
+    Use for channel references (`ch("../bezel")`), time references (`$F`),
+    or any other dynamic-value pattern. v2 keyboard wires Python SOPs and
+    Box `size` parms to HDA-level parameters via this.
+
+    Args:
+        path: full node path (preferred)
+        node_path: legacy alias for `path`
+        name: parameter name on the node
+        expression: expression string (e.g. 'ch("../../bezel")', '$F * 0.1')
+        language: "hscript" (default) or "python"
+    """
+    try:
+        resolved = _resolve_node_path(path, node_path, "node_set_parm_expression")
+        conn = get_houdini_connection()
+        response = conn.send_command("node_set_parm_expression", {
+            "path": resolved, "name": name, "expression": expression,
+            "language": language,
+        })
+        return _wrap_response(response, "node_set_parm_expression")
+    except ConnectionError as e:
+        return f"Connection Error in node_set_parm_expression: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_set_parm_expression: {str(e)}", exc_info=True)
+        return f"Server Error in node_set_parm_expression: {str(e)}"
+
+
+# -------------------------------------------------------------------
+# Typed SOP builders (don/fixes 2026-04-26)
+# Compress the create-node + configure pattern for the most common SOPs.
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def houdini_sop_create_box(
+    ctx: Context,
+    parent_path: str,
+    name: str = "box1",
+    size: List[float] = None,
+    t: List[float] = None,
+) -> str:
+    """
+    Create a Box SOP with size and translate. Returns the new node's path.
+
+    Args:
+        parent_path: parent into which to create
+        name: node name (default "box1"; auto-suffixed on collision)
+        size: [x, y, z] dimensions (default [1,1,1])
+        t: [x, y, z] translate (default [0,0,0])
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("sop_create_box", {
+            "parent_path": parent_path,
+            "name": name,
+            "size": size or [1.0, 1.0, 1.0],
+            "t": t or [0.0, 0.0, 0.0],
+        })
+        return _wrap_response(response, "sop_create_box")
+    except ConnectionError as e:
+        return f"Connection Error in sop_create_box: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_sop_create_box: {str(e)}", exc_info=True)
+        return f"Server Error in sop_create_box: {str(e)}"
+
+
+@mcp.tool()
+def houdini_sop_create_attribwrangle(
+    ctx: Context,
+    parent_path: str,
+    name: str = "wrangle1",
+    snippet: str = "",
+    run_over: str = "point",
+    inputs: List[str] = None,
+) -> str:
+    """
+    Create an Attribute Wrangle SOP with VEX snippet + run-over class.
+
+    Args:
+        parent_path: parent into which to create
+        name: node name
+        snippet: VEX code (multi-line OK)
+        run_over: "detail" | "primitive" | "point" (default) | "vertex"
+        inputs: optional list of node paths to wire to inputs in order
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("sop_create_attribwrangle", {
+            "parent_path": parent_path,
+            "name": name,
+            "snippet": snippet,
+            "run_over": run_over,
+            "inputs": inputs or [],
+        })
+        return _wrap_response(response, "sop_create_attribwrangle")
+    except ConnectionError as e:
+        return f"Connection Error in sop_create_attribwrangle: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_sop_create_attribwrangle: {str(e)}", exc_info=True)
+        return f"Server Error in sop_create_attribwrangle: {str(e)}"
+
+
+@mcp.tool()
+def houdini_sop_create_copytopoints(
+    ctx: Context,
+    parent_path: str,
+    name: str = "copy1",
+    template_input: str = None,
+    target_input: str = None,
+) -> str:
+    """
+    Create a Copy to Points SOP and wire two inputs.
+
+    Args:
+        parent_path: parent into which to create
+        name: node name
+        template_input: node path for the geometry to copy (input 0)
+        target_input: node path for the points to copy onto (input 1)
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("sop_create_copytopoints", {
+            "parent_path": parent_path,
+            "name": name,
+            "template_input": template_input,
+            "target_input": target_input,
+        })
+        return _wrap_response(response, "sop_create_copytopoints")
+    except ConnectionError as e:
+        return f"Connection Error in sop_create_copytopoints: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_sop_create_copytopoints: {str(e)}", exc_info=True)
+        return f"Server Error in sop_create_copytopoints: {str(e)}"
+
+
+@mcp.tool()
+def houdini_sop_create_merge(
+    ctx: Context,
+    parent_path: str,
+    name: str = "merge1",
+    inputs: List[str] = None,
+) -> str:
+    """
+    Create a Merge SOP with N inputs wired in order.
+
+    Args:
+        parent_path: parent into which to create
+        name: node name
+        inputs: list of node paths to wire in order (input 0, 1, 2, ...)
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("sop_create_merge", {
+            "parent_path": parent_path,
+            "name": name,
+            "inputs": inputs or [],
+        })
+        return _wrap_response(response, "sop_create_merge")
+    except ConnectionError as e:
+        return f"Connection Error in sop_create_merge: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_sop_create_merge: {str(e)}", exc_info=True)
+        return f"Server Error in sop_create_merge: {str(e)}"
+
+
+@mcp.tool()
+def houdini_sop_create_python(
+    ctx: Context,
+    parent_path: str,
+    name: str = "python1",
+    code: str = None,
+    inputs: List[str] = None,
+    cook: bool = True,
+) -> str:
+    """
+    Create a Python SOP, set its code, and optionally cook.
+
+    Combines create_node + python_sop_set_code in one call.
+
+    Args:
+        parent_path: parent into which to create
+        name: node name
+        code: multi-line Python source for the SOP (raw — no escaping needed)
+        inputs: list of node paths to wire to inputs in order
+        cook: force-cook after creation (default True); returns errors +
+            point/prim counts
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("sop_create_python", {
+            "parent_path": parent_path,
+            "name": name,
+            "code": code,
+            "inputs": inputs or [],
+            "cook": cook,
+        })
+        return _wrap_response(response, "sop_create_python")
+    except ConnectionError as e:
+        return f"Connection Error in sop_create_python: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_sop_create_python: {str(e)}", exc_info=True)
+        return f"Server Error in sop_create_python: {str(e)}"
 
 
 def main():

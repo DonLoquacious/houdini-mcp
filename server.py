@@ -232,6 +232,17 @@ class HoudiniMCPServer:
             "hda_save": self.hda_save,
             "hda_install": self.hda_install,
             "hda_inspect": self.hda_inspect,
+            "hda_set_parm_interface": self.hda_set_parm_interface,
+            "hda_create_instance": self.hda_create_instance,
+            # Channel-reference + Python SOP authoring
+            "node_set_parm_expression": self.node_set_parm_expression,
+            "python_sop_set_code": self.python_sop_set_code,
+            # Typed SOP builders
+            "sop_create_box": self.sop_create_box,
+            "sop_create_attribwrangle": self.sop_create_attribwrangle,
+            "sop_create_copytopoints": self.sop_create_copytopoints,
+            "sop_create_merge": self.sop_create_merge,
+            "sop_create_python": self.sop_create_python,
             # Viewport
             "viewport_frame_node": self.viewport_frame_node,
         }
@@ -701,12 +712,19 @@ class HoudiniMCPServer:
             ],
         }
 
-    def hda_inspect(self, library_path, include_parms=True):
+    def hda_inspect(self, library_path, include_parms=True,
+                    include_internal_network=False, include_section_contents=False):
         """Read an HDA library's definitions without installing.
 
         Returns name, category, version, input bounds, parm interface tree,
         and section names. Useful for round-trip validation: author an HDA,
         save it, then `hda_inspect` to assert the result matches the spec.
+
+        Optional fields (off by default — opt-in to keep the response small):
+          - include_internal_network: include the HDA's contained SOP tree
+            (instantiates a temp instance, walks children(), tears down).
+          - include_section_contents: include the text body of every section
+            (PythonModule, OnCreated, Help, etc.) as a dict.
         """
         library_path = hou.expandString(library_path)
         defs = hou.hda.definitionsInFile(library_path)
@@ -737,6 +755,52 @@ class HoudiniMCPServer:
                 items.append(entry)
             return items
 
+        def _walk_internal_network(d):
+            """Instantiate a temp instance, walk its children, tear it down."""
+            # Make sure the def is installed first; else createNode fails
+            if d.libraryFilePath() not in hou.hda.loadedFiles():
+                hou.hda.installFile(d.libraryFilePath())
+            # Find a parent compatible with this node's category
+            cat_name = d.nodeTypeCategory().name()
+            parent_path_map = {
+                "Sop": "/obj",   # need a geo container
+                "Object": "/obj",
+                "Dop": "/obj",
+                "Lop": "/stage",
+                "Cop2": "/img",
+            }
+            parent_root = parent_path_map.get(cat_name, "/obj")
+            parent = hou.node(parent_root)
+            if parent is None:
+                return None
+            try:
+                # SOP HDA needs a geo container as parent
+                if cat_name == "Sop":
+                    geo = parent.createNode("geo", "_introspect_tmp")
+                    inst_parent = geo
+                else:
+                    inst_parent = parent
+                inst = inst_parent.createNode(d.nodeTypeName(), "_introspect_inst")
+                try:
+                    inst.allowEditingOfContents()
+                except Exception:
+                    pass
+                tree = []
+                for child in inst.children():
+                    tree.append({
+                        "path": child.path().split("_introspect_inst", 1)[-1],
+                        "name": child.name(),
+                        "type": child.type().name(),
+                    })
+                # Cleanup
+                if cat_name == "Sop":
+                    geo.destroy()
+                else:
+                    inst.destroy()
+                return tree
+            except Exception as e:
+                return {"error": str(e)}
+
         result = []
         for d in defs:
             entry = {
@@ -752,8 +816,543 @@ class HoudiniMCPServer:
             if include_parms:
                 ptg = d.parmTemplateGroup()
                 entry["parms"] = _walk_parms(ptg)
+            if include_section_contents:
+                sections = {}
+                for sec_name, sec in d.sections().items():
+                    try:
+                        sections[sec_name] = sec.contents()
+                    except Exception as e:
+                        sections[sec_name] = f"<error reading: {e}>"
+                entry["sections"] = sections
+            if include_internal_network:
+                entry["internal_network"] = _walk_internal_network(d)
             result.append(entry)
         return {"library": library_path, "definitions": result}
+
+    # -------------------------------------------------------------------------
+    # HDA parameter-interface authoring (don/fixes 2026-04-26)
+    # -------------------------------------------------------------------------
+
+    def _build_parm_template(self, spec):
+        """Build a hou.ParmTemplate from a JSON spec dict. Recursive for folders.
+
+        Returns a configured ParmTemplate or None if the type is unknown.
+        Spec format documented in `hda_set_parm_interface`.
+        """
+        ptype = (spec.get("type") or "").lower()
+        name = spec.get("name")
+        if not name:
+            return None
+        label = spec.get("label", name.replace("_", " ").title())
+        help_text = spec.get("help", "")
+        tags = dict(spec.get("tags") or {})
+
+        template = None
+
+        if ptype == "folder":
+            folder_type_str = (spec.get("folder_type") or "tabs").lower()
+            # Lazy lookup so a missing-attribute exception doesn't blow up
+            # the whole map construction. Houdini 21 doesn't have Border
+            # (the older API name); ImportBlock is new in 21.
+            folder_type_aliases = {
+                "tabs": "Tabs",
+                "simple": "Simple",
+                "collapsible": "Collapsible",
+                "border": "Border",
+                "radiobuttons": "RadioButtons",
+                "multiparm_block": "MultiparmBlock",
+                "scrolling_multiparm_block": "ScrollingMultiparmBlock",
+                "tabbed_multiparm_block": "TabbedMultiparmBlock",
+                "import_block": "ImportBlock",
+            }
+            ftype_attr = folder_type_aliases.get(folder_type_str, "Tabs")
+            ftype = getattr(hou.folderType, ftype_attr,
+                           getattr(hou.folderType, "Tabs"))
+            template = hou.FolderParmTemplate(name, label, folder_type=ftype)
+            for child_spec in spec.get("children", []):
+                child = self._build_parm_template(child_spec)
+                if child is not None:
+                    template.addParmTemplate(child)
+
+        elif ptype == "float":
+            components = int(spec.get("components", 1))
+            default = spec.get("default", 0.0)
+            if not isinstance(default, (list, tuple)):
+                default = [default] * components
+            kwargs = dict(default_value=tuple(default))
+            if "min" in spec:
+                kwargs["min"] = float(spec["min"])
+            if "max" in spec:
+                kwargs["max"] = float(spec["max"])
+            if "min_is_strict" in spec:
+                kwargs["min_is_strict"] = bool(spec["min_is_strict"])
+            if "max_is_strict" in spec:
+                kwargs["max_is_strict"] = bool(spec["max_is_strict"])
+            template = hou.FloatParmTemplate(name, label, components, **kwargs)
+
+        elif ptype == "int":
+            components = int(spec.get("components", 1))
+            default = spec.get("default", 0)
+            if not isinstance(default, (list, tuple)):
+                default = [default] * components
+            kwargs = dict(default_value=tuple(int(d) for d in default))
+            if "min" in spec:
+                kwargs["min"] = int(spec["min"])
+            if "max" in spec:
+                kwargs["max"] = int(spec["max"])
+            template = hou.IntParmTemplate(name, label, components, **kwargs)
+
+        elif ptype == "string":
+            string_type_str = (spec.get("string_type") or "regular").lower()
+            st_map = {
+                "regular": hou.stringParmType.Regular,
+                "file_reference": hou.stringParmType.FileReference,
+                "node_reference": hou.stringParmType.NodeReference,
+            }
+            string_type = st_map.get(string_type_str, hou.stringParmType.Regular)
+            components = int(spec.get("components", 1))
+            default = spec.get("default", "")
+            if not isinstance(default, (list, tuple)):
+                default = [default] * components
+            template = hou.StringParmTemplate(
+                name, label, components,
+                default_value=tuple(default),
+                string_type=string_type,
+            )
+
+        elif ptype == "toggle":
+            template = hou.ToggleParmTemplate(name, label, default_value=bool(spec.get("default", False)))
+
+        elif ptype == "menu":
+            items = tuple(spec.get("items", []))
+            labels = tuple(spec.get("labels", items))
+            template = hou.MenuParmTemplate(
+                name, label,
+                menu_items=items,
+                menu_labels=labels,
+                default_value=int(spec.get("default", 0)),
+            )
+
+        elif ptype == "button":
+            template = hou.ButtonParmTemplate(name, label)
+            callback = spec.get("callback")
+            if callback:
+                tags.setdefault("script_callback", callback)
+                tags.setdefault("script_callback_language",
+                                spec.get("callback_language", "python"))
+
+        elif ptype == "color":
+            default = spec.get("default", [1.0, 1.0, 1.0])
+            if not isinstance(default, (list, tuple)) or len(default) != 3:
+                default = [1.0, 1.0, 1.0]
+            template = hou.FloatParmTemplate(
+                name, label, 3,
+                default_value=tuple(float(c) for c in default),
+                min=0.0, max=1.0,
+                look=hou.parmLook.ColorSquare,
+                naming_scheme=hou.parmNamingScheme.RGBA,
+            )
+
+        elif ptype == "vector3":
+            default = spec.get("default", [0.0, 0.0, 0.0])
+            if not isinstance(default, (list, tuple)) or len(default) != 3:
+                default = [0.0, 0.0, 0.0]
+            kwargs = dict(default_value=tuple(float(c) for c in default))
+            if "min" in spec:
+                kwargs["min"] = float(spec["min"])
+            if "max" in spec:
+                kwargs["max"] = float(spec["max"])
+            template = hou.FloatParmTemplate(
+                name, label, 3,
+                naming_scheme=hou.parmNamingScheme.XYZW,
+                **kwargs,
+            )
+
+        elif ptype == "ramp":
+            ramp_type_str = (spec.get("ramp_type") or "float").lower()
+            ramp_type = (hou.rampParmType.Float if ramp_type_str == "float"
+                         else hou.rampParmType.Color)
+            basis_str = (spec.get("default_basis") or "linear").lower()
+            basis_aliases = {
+                "linear": "Linear",
+                "constant": "Constant",
+                "catmullrom": "CatmullRom",
+                "monotonecubic": "MonotoneCubic",
+                "bezier": "Bezier",
+                "bspline": "BSpline",
+                "hermite": "Hermite",
+            }
+            basis_attr = basis_aliases.get(basis_str, "Linear")
+            basis = getattr(hou.rampBasis, basis_attr,
+                           getattr(hou.rampBasis, "Linear"))
+            template = hou.RampParmTemplate(
+                name, label,
+                ramp_parm_type=ramp_type,
+                default_value=int(spec.get("default_points", 2)),
+                default_basis=basis,
+            )
+
+        elif ptype == "separator":
+            template = hou.SeparatorParmTemplate(name)
+
+        elif ptype == "label":
+            template = hou.LabelParmTemplate(name, label)
+
+        else:
+            return None  # unknown type
+
+        # Attach common decorations
+        if template is not None:
+            if help_text:
+                try:
+                    template.setHelp(help_text)
+                except Exception:
+                    pass
+            if tags:
+                try:
+                    template.setTags(tags)
+                except Exception:
+                    pass
+            if "disable_when" in spec:
+                try:
+                    template.setDisableWhen(spec["disable_when"])
+                except Exception:
+                    pass
+            if "hide_when" in spec:
+                try:
+                    template.setHideWhen(spec["hide_when"])
+                except Exception:
+                    pass
+
+        return template
+
+    def hda_set_parm_interface(self, node_path, parms, save=True):
+        """Apply a parm-tree spec to the HDA *definition* (not the instance).
+
+        This avoids the foot-gun where `Node.setParmTemplateGroup(ptg)` +
+        `definition.save()` silently fails to persist the type's interface
+        (the save reads the definition's group, which never received the edit).
+        We always write to the definition.
+
+        Spec format: a list of parm specs at the top level. Each parm spec
+        is a dict with at minimum {"type", "name"}. Common types:
+
+          - "folder": {type, name, label, folder_type, children}
+            folder_type: tabs (default) | simple | collapsible | border |
+                         radiobuttons | multiparm_block |
+                         scrolling_multiparm_block | tabbed_multiparm_block
+          - "float":   {type, name, label, components?, default, min, max,
+                        min_is_strict, max_is_strict}
+          - "int":     {type, name, label, components?, default, min, max}
+          - "string":  {type, name, label, components?, default,
+                        string_type: regular | file_reference | node_reference}
+          - "toggle":  {type, name, label, default}
+          - "menu":    {type, name, label, items[], labels[], default}
+          - "button":  {type, name, label, callback?, callback_language?}
+          - "color":   {type, name, label, default[3]} — shorthand for vec3 RGBA
+          - "vector3": {type, name, label, default[3], min, max} — XYZ-named
+          - "ramp":    {type, name, label, ramp_type: float|color,
+                        default_points, default_basis}
+          - "separator": {type, name}
+          - "label":   {type, name, label}
+
+        All parm specs accept optional: help, tags (dict),
+        disable_when (string), hide_when (string).
+
+        Existing top-level templates in the parm interface are cleared before
+        applying the new spec.
+
+        If save=True (default), persists the library to disk after applying.
+
+        Returns: post-save introspection dict with library_path, type_name,
+        parm_count, and the actual on-disk parm tree.
+        """
+        node = hou.node(node_path)
+        if node is None:
+            raise ValueError(f"Node not found: {node_path}")
+
+        node_type = node.type()
+        hda_def = node_type.definition()
+        if hda_def is None:
+            raise ValueError(
+                f"Node {node_path} (type {node_type.name()}) is not an HDA "
+                "instance — promote with hda_create_from_subnet first"
+            )
+
+        # Build a fresh ParmTemplateGroup off the current one (preserves the
+        # group's metadata) and clear the templates inside it.
+        ptg = hda_def.parmTemplateGroup()
+        for pt in list(ptg.parmTemplates()):
+            ptg.remove(pt.name())
+
+        # Walk the spec
+        for parm_spec in (parms or []):
+            template = self._build_parm_template(parm_spec)
+            if template is not None:
+                ptg.append(template)
+
+        # Apply to *definition*, NOT the instance
+        hda_def.setParmTemplateGroup(ptg)
+        if save:
+            hda_def.save(hda_def.libraryFilePath())
+
+        # Read back for verification
+        ptg_after = hda_def.parmTemplateGroup()
+
+        def _serialize(pt_iter):
+            out = []
+            for pt in pt_iter:
+                item = {
+                    "name": pt.name(),
+                    "label": pt.label(),
+                    "type": type(pt).__name__,
+                }
+                if hasattr(pt, "numComponents"):
+                    item["components"] = pt.numComponents()
+                if hasattr(pt, "defaultValue"):
+                    try:
+                        item["default"] = pt.defaultValue()
+                    except Exception:
+                        pass
+                if isinstance(pt, hou.FolderParmTemplate):
+                    item["folder_type"] = pt.folderType().name()
+                    item["children"] = _serialize(pt.parmTemplates())
+                out.append(item)
+            return out
+
+        return {
+            "library": hda_def.libraryFilePath(),
+            "type_name": hda_def.nodeTypeName(),
+            "saved": save,
+            "top_level_count": sum(1 for _ in ptg_after.parmTemplates()),
+            "parms": _serialize(ptg_after.parmTemplates()),
+        }
+
+    def hda_create_instance(self, type_name, parent_path="/obj", name=None):
+        """Drop a fresh instance of an installed HDA into a parent.
+
+        For SOP-context HDAs, the parent must be a Geometry node; for OBJ
+        HDAs, /obj works directly. We don't auto-create a geo container —
+        caller is responsible for setting up the parent.
+
+        Returns the new instance's path, type name, parm count, and any
+        cook errors (after a forced cook).
+        """
+        parent = hou.node(parent_path)
+        if parent is None:
+            raise ValueError(f"Parent not found: {parent_path}")
+        try:
+            inst = parent.createNode(type_name, name)
+        except hou.OperationFailed as e:
+            raise ValueError(
+                f"Failed to create instance of {type_name} in {parent_path}: {e}. "
+                f"Is the HDA installed? Try hda_install first."
+            )
+        try:
+            inst.cook(force=True)
+            errs = inst.errors()
+            warns = inst.warnings()
+        except Exception as e:
+            errs = (str(e),)
+            warns = ()
+        return {
+            "path": inst.path(),
+            "type_name": inst.type().name(),
+            "parm_count": len(inst.parms()),
+            "errors": list(errs),
+            "warnings": list(warns),
+        }
+
+    # -------------------------------------------------------------------------
+    # Python SOP code authoring + channel-reference expression
+    # -------------------------------------------------------------------------
+
+    def python_sop_set_code(self, path, code, cook=True):
+        """Set the `python` parm on a Python SOP. Optionally force-cook and
+        report errors/geometry stats.
+
+        Args:
+            path: Python SOP node path (creates one with create_node first
+                  if needed).
+            code: multi-line Python source. Pass as a raw string — bridge
+                  does no escape transformation. Standard Python SOP idiom:
+
+                    node = hou.pwd()
+                    geo = node.geometry()
+                    geo.clear()
+                    # ... build geometry ...
+
+            cook: if True (default), force-cook after set and return errors +
+                  point/prim counts.
+        """
+        node = hou.node(path)
+        if node is None:
+            raise ValueError(f"Node not found: {path}")
+        if "python" not in [p.name() for p in node.parms()]:
+            raise ValueError(
+                f"Node {path} (type {node.type().name()}) has no `python` parm. "
+                "Is this a Python SOP?"
+            )
+        node.parm("python").set(code)
+        result = {
+            "path": node.path(),
+            "code_length": len(code),
+            "cooked": False,
+        }
+        if cook:
+            try:
+                node.cook(force=True)
+                result["cooked"] = True
+                result["errors"] = list(node.errors())
+                result["warnings"] = list(node.warnings())
+                geo = node.geometry()
+                if geo is not None:
+                    result["points"] = len(geo.points())
+                    result["prims"] = len(geo.prims())
+            except Exception as e:
+                result["cook_exception"] = str(e)
+                result["errors"] = list(node.errors())
+        return result
+
+    def node_set_parm_expression(self, path, name, expression, language="hscript"):
+        """Set a parameter to a reference expression rather than a literal value.
+
+        Use for channel references (`ch("../bezel")`), time references
+        (`$F`), or any other dynamic-value pattern.
+
+        Args:
+            path: full node path
+            name: parameter name
+            expression: expression string (e.g. 'ch("../../bezel")')
+            language: "hscript" (default) or "python"
+        """
+        node = hou.node(path)
+        if node is None:
+            raise ValueError(f"Node not found: {path}")
+        parm = node.parm(name)
+        if parm is None:
+            raise ValueError(f"Parameter not found: {path}/{name}")
+        lang_map = {
+            "hscript": hou.exprLanguage.Hscript,
+            "python": hou.exprLanguage.Python,
+        }
+        lang = lang_map.get(language.lower(), hou.exprLanguage.Hscript)
+        parm.setExpression(expression, language=lang)
+        return {
+            "path": node.path(),
+            "parm": name,
+            "expression": parm.expression(),
+            "language": language,
+            "evaluated": parm.eval(),
+        }
+
+    # -------------------------------------------------------------------------
+    # Typed SOP builders (don/fixes 2026-04-26)
+    # Wrapping the create+configure pattern for the most common SOPs.
+    # -------------------------------------------------------------------------
+
+    def sop_create_box(self, parent_path, name="box1", size=(1.0, 1.0, 1.0),
+                       t=(0.0, 0.0, 0.0)):
+        """Create a Box SOP with size + translate. Returns the new node's path."""
+        parent = hou.node(parent_path)
+        if parent is None:
+            raise ValueError(f"Parent not found: {parent_path}")
+        n = parent.createNode("box", name)
+        n.parmTuple("size").set(tuple(float(x) for x in size))
+        n.parmTuple("t").set(tuple(float(x) for x in t))
+        return {"path": n.path(), "type": "box", "size": list(size), "t": list(t)}
+
+    def sop_create_attribwrangle(self, parent_path, name="wrangle1",
+                                  snippet="", run_over="point", inputs=None):
+        """Create an Attribute Wrangle with snippet + run-over class.
+
+        run_over: "detail" / "primitive" / "point" / "vertex"
+        inputs: optional list of node paths to connect to inputs in order
+        """
+        parent = hou.node(parent_path)
+        if parent is None:
+            raise ValueError(f"Parent not found: {parent_path}")
+        n = parent.createNode("attribwrangle", name)
+        n.parm("snippet").set(snippet or "")
+        run_over_map = {"detail": 0, "primitive": 1, "point": 2, "vertex": 3}
+        n.parm("class").set(run_over_map.get(run_over.lower(), 2))
+        if inputs:
+            for i, in_path in enumerate(inputs):
+                src = hou.node(in_path)
+                if src is None:
+                    continue
+                n.setInput(i, src)
+        return {"path": n.path(), "type": "attribwrangle", "run_over": run_over}
+
+    def sop_create_copytopoints(self, parent_path, name="copy1",
+                                 template_input=None, target_input=None):
+        """Create a Copy to Points SOP and wire two inputs.
+
+        template_input: node path for the geometry to copy (input 0)
+        target_input:   node path for the points to copy onto (input 1)
+        """
+        parent = hou.node(parent_path)
+        if parent is None:
+            raise ValueError(f"Parent not found: {parent_path}")
+        n = parent.createNode("copytopoints::2.0", name)
+        if template_input:
+            src = hou.node(template_input)
+            if src is not None:
+                n.setInput(0, src)
+        if target_input:
+            tgt = hou.node(target_input)
+            if tgt is not None:
+                n.setInput(1, tgt)
+        return {"path": n.path(), "type": "copytopoints::2.0"}
+
+    def sop_create_merge(self, parent_path, name="merge1", inputs=None):
+        """Create a Merge SOP with N inputs wired in order.
+
+        inputs: list of node paths
+        """
+        parent = hou.node(parent_path)
+        if parent is None:
+            raise ValueError(f"Parent not found: {parent_path}")
+        n = parent.createNode("merge", name)
+        if inputs:
+            for i, in_path in enumerate(inputs):
+                src = hou.node(in_path)
+                if src is not None:
+                    n.setInput(i, src)
+        return {"path": n.path(), "type": "merge", "input_count": len(inputs or [])}
+
+    def sop_create_python(self, parent_path, name="python1", code=None,
+                          inputs=None, cook=True):
+        """Create a Python SOP with code + optional inputs.
+
+        Combines create_node + python_sop_set_code in one call.
+        """
+        parent = hou.node(parent_path)
+        if parent is None:
+            raise ValueError(f"Parent not found: {parent_path}")
+        n = parent.createNode("python", name)
+        if inputs:
+            for i, in_path in enumerate(inputs):
+                src = hou.node(in_path)
+                if src is not None:
+                    n.setInput(i, src)
+        if code is not None:
+            n.parm("python").set(code)
+        result = {"path": n.path(), "type": "python"}
+        if cook and code is not None:
+            try:
+                n.cook(force=True)
+                result["cooked"] = True
+                result["errors"] = list(n.errors())
+                result["warnings"] = list(n.warnings())
+                geo = n.geometry()
+                if geo is not None:
+                    result["points"] = len(geo.points())
+                    result["prims"] = len(geo.prims())
+            except Exception as e:
+                result["cook_exception"] = str(e)
+                result["errors"] = list(n.errors())
+        return result
 
     # -------------------------------------------------------------------------
     # Viewport (for visual feedback)
