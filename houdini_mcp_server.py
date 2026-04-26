@@ -4,22 +4,35 @@ houdini_mcp_server.py
 
 This is the "bridge" or "driver" script that Claude will run via `uv run`.
 It uses the MCP library (fastmcp) to communicate with Claude over stdio,
-and relays each command to the local Houdini plugin on port 9876.
+and relays each command to the local Houdini plugin on the configured port
+(MCP_HOUDINI_HOST / MCP_HOUDINI_PORT env vars, defaults localhost:9877).
 """
 import sys
 import os
 import site
+import glob
 
 # Get the directory where the script is located
 script_dir = os.path.dirname(os.path.abspath(__file__))
 
-# Add the virtual environment's site-packages to Python's path
-venv_site_packages = os.path.join(script_dir, '.venv', 'Lib', 'site-packages')
-if os.path.exists(venv_site_packages):
-    sys.path.insert(0, venv_site_packages)
-    print(f"Added {venv_site_packages} to sys.path", file=sys.stderr)
-else:
-    print(f"Warning: Virtual environment site-packages not found at {venv_site_packages}", file=sys.stderr)
+# Add the virtual environment's site-packages to Python's path.
+# Cross-platform: Windows uses .venv/Lib/site-packages; Unix uses
+# .venv/lib/pythonX.Y/site-packages.
+venv_candidates = [
+    os.path.join(script_dir, '.venv', 'Lib', 'site-packages'),  # Windows
+]
+# Match any Python minor version on Unix.
+venv_candidates.extend(
+    sorted(glob.glob(os.path.join(script_dir, '.venv', 'lib', 'python*', 'site-packages')))
+)
+added_any = False
+for candidate in venv_candidates:
+    if os.path.exists(candidate):
+        sys.path.insert(0, candidate)
+        print(f"Added {candidate} to sys.path", file=sys.stderr)
+        added_any = True
+if not added_any:
+    print(f"Warning: No .venv site-packages found under {script_dir}/.venv", file=sys.stderr)
 
 
 # For debugging
@@ -42,7 +55,7 @@ try:
     LANGCHAIN_AVAILABLE = True
 except ImportError:
     LANGCHAIN_AVAILABLE = False
-    print("Warning: Langchain not found. opus_get_model_params_schema tool will be limited.", file=sys.stderr)
+    print("Warning: Langchain not found. houdini_opus_get_model_params_schema tool will be limited.", file=sys.stderr)
 
 # Load environment variables from urls.env located in the script's directory
 dotenv_path = os.path.join(script_dir, 'urls.env')
@@ -439,14 +452,21 @@ class HoudiniConnection:
         """
         Send a JSON command to Houdini's server and wait for the JSON response.
         Returns the parsed Python dict (e.g. {"status": "success", "result": {...}})
+
+        Connect-per-call (don/fixes 2026-04-26): every send_command opens
+        a fresh TCP socket, sends, receives, and disconnects in a finally
+        block. Combined with the in-Houdini server's multi-client design
+        (see server.py), this lets multiple workshop-mcp / Claude
+        sessions coexist without one bridge's persistent connection
+        starving the others' probes. Adds ~1-3ms per call vs. the old
+        cached-socket path; a tiny price for the architectural fix.
         """
         if not self.connect():
             # Instead of raising, return an error dict consistent with API errors
-            error_msg = "Could not connect to Houdini on port 9876."
+            error_msg = f"Could not connect to Houdini on {self.host}:{self.port}."
             logger.error(error_msg)
             # Return structure similar to API failures
             return {"status": "error", "message": error_msg, "origin": "mcp_server_connection"}
-            # raise ConnectionError("Could not connect to Houdini on port 9876.") # Original way
 
         command = {"type": cmd_type, "params": params or {}}
         data_out = json.dumps(command).encode("utf-8")
@@ -457,75 +477,76 @@ class HoudiniConnection:
             logger.info(f"Sent command to Houdini: {command}")
 
             # Read response. We'll accumulate chunks until we can parse a full JSON.
-            chunks = []
-            self.sock.settimeout(10.0) # Use TIMEOUT? Or keep specific timeout for Houdini comms?
+            self.sock.settimeout(10.0)
             buffer = b""
             start_time = asyncio.get_event_loop().time()
             while True:
-                 # Check for timeout
-                if asyncio.get_event_loop().time() - start_time > 10.0: # Use same timeout value
-                     raise socket.timeout("Timeout waiting for Houdini response")
-                     
-                # Non-blocking read if possible, or use select/poll?
-                # Sticking with blocking recv with timeout for now
+                if asyncio.get_event_loop().time() - start_time > 10.0:
+                    raise socket.timeout("Timeout waiting for Houdini response")
+
                 chunk = self.sock.recv(8192)
                 if not chunk:
                     # Connection closed gracefully by Houdini?
-                    if buffer: # If we have partial data, it's an error
-                         raise ConnectionAbortedError("Connection closed by Houdini with incomplete data.")
-                    else: # No data received and socket closed -> Houdini might have crashed?
-                         raise ConnectionAbortedError("Connection closed by Houdini before sending data.")
-                         
+                    if buffer:
+                        raise ConnectionAbortedError("Connection closed by Houdini with incomplete data.")
+                    else:
+                        raise ConnectionAbortedError("Connection closed by Houdini before sending data.")
+
                 buffer += chunk
                 # Try to decode the accumulated buffer
                 try:
                     decoded_string = buffer.decode("utf-8")
-                    # Attempt to load JSON from the decoded string
                     parsed = json.loads(decoded_string)
-                    # If successful, we have a complete JSON object
                     logger.info(f"Received response from Houdini: {parsed}")
                     return parsed
                 except json.JSONDecodeError:
                     # Not a complete JSON object yet, continue receiving
                     continue
                 except UnicodeDecodeError:
-                    # Data received is not valid UTF-8
-                     logger.error("Received non-UTF-8 data from Houdini")
-                     raise ValueError("Received non-UTF-8 data from Houdini")
+                    logger.error("Received non-UTF-8 data from Houdini")
+                    raise ValueError("Received non-UTF-8 data from Houdini")
 
-            # Should not be reached if loop exits via return or exception
-            # raise Exception("No (or incomplete) data from Houdini; EOF reached without valid JSON.")
-
-        except socket.timeout: # Explicitly catch socket timeout
+        except socket.timeout:
             error_msg = "Timeout receiving data from Houdini."
             logger.error(error_msg)
-            self.disconnect()
             return {"status": "error", "message": error_msg, "origin": "mcp_server_send_command_timeout"}
         except Exception as e:
             error_msg = f"Error during Houdini communication for command '{cmd_type}': {str(e)}"
             logger.error(error_msg)
-            # Invalidate socket so we reconnect next time
-            self.disconnect()
-            # Return error dict consistent with API failures
             return {"status": "error", "message": error_msg, "origin": "mcp_server_send_command"}
-            # raise # Re-raise original exception? Or return dict? Returning dict.
+        finally:
+            # Connect-per-call: drop the socket so the next call opens a
+            # fresh one. Without this, the bridge holds a persistent
+            # connection and starves other Claude sessions trying to
+            # reach the same Houdini instance.
+            self.disconnect()
 
 
 # A global Houdini connection object
 _houdini_connection: HoudiniConnection = None
 
+_HOUDINI_CONN_HOST = os.environ.get("MCP_HOUDINI_HOST", "localhost")
+_HOUDINI_CONN_PORT = int(os.environ.get("MCP_HOUDINI_PORT", "9877"))
+
+
 def get_houdini_connection() -> HoudiniConnection:
-    """Get or create a persistent HoudiniConnection object."""
+    """Get or create a persistent HoudiniConnection object.
+
+    Connection target is read from MCP_HOUDINI_HOST / MCP_HOUDINI_PORT
+    env vars (defaults: localhost, 9877). When workshop-mcp spawns
+    multiple mcp-houdini children for different buckets, each child
+    gets a different port via env so it talks to its own Houdini.
+    """
     global _houdini_connection
     if _houdini_connection is None:
-        logger.info("Creating new HoudiniConnection.")
-        _houdini_connection = HoudiniConnection(host="localhost", port=9876)
+        logger.info(f"Creating new HoudiniConnection to {_HOUDINI_CONN_HOST}:{_HOUDINI_CONN_PORT}.")
+        _houdini_connection = HoudiniConnection(host=_HOUDINI_CONN_HOST, port=_HOUDINI_CONN_PORT)
 
     # Always try to connect, returns True if already connected or successful now
     if not _houdini_connection.connect():
          # Connection failed, reset _houdini_connection to allow retry next time?
          _houdini_connection = None
-         raise ConnectionError("Could not connect to Houdini on localhost:9876. Is the plugin running?")
+         raise ConnectionError(f"Could not connect to Houdini on {_HOUDINI_CONN_HOST}:{_HOUDINI_CONN_PORT}. Is the plugin running?")
          
     return _houdini_connection
 
@@ -546,7 +567,7 @@ async def server_lifespan(app: FastMCP):
     #     logger.info("Successfully connected to Houdini on startup.")
     # except Exception as e:
     #     logger.warning(f"Could not connect to Houdini on startup: {e}")
-    #     logger.warning("Make sure Houdini is running with the plugin on port 9876.")
+    #     logger.warning("Make sure Houdini is running with the plugin on port 9877.")
     yield {} # Context is empty for now
     logger.info("Houdini MCP server shutting down.")
     global _houdini_connection
@@ -562,7 +583,7 @@ mcp.lifespan = server_lifespan
 # Original Houdini Tools (Get/Create Node, Execute Code)
 # -------------------------------------------------------------------
 @mcp.tool()
-def get_scene_info(ctx: Context) -> str:
+def houdini_get_scene_info(ctx: Context) -> str:
     """
     Ask Houdini for scene info. Returns JSON as a string.
     """
@@ -579,11 +600,11 @@ def get_scene_info(ctx: Context) -> str:
          return f"Connection Error getting scene info: {str(e)}"
     except Exception as e:
         # Catch-all for unexpected errors in this function
-        logger.error(f"Unexpected error in get_scene_info tool: {str(e)}", exc_info=True)
+        logger.error(f"Unexpected error in houdini_get_scene_info tool: {str(e)}", exc_info=True)
         return f"Server Error retrieving scene info: {str(e)}"
 
 @mcp.tool()
-def create_node(ctx: Context, node_type: str, parent_path: str = "/obj", name: str = None) -> str:
+def houdini_create_node(ctx: Context, node_type: str, parent_path: str = "/obj", name: str = None) -> str:
     """
     Create a new node in Houdini.
     """
@@ -601,11 +622,11 @@ def create_node(ctx: Context, node_type: str, parent_path: str = "/obj", name: s
     except ConnectionError as e:
          return f"Connection Error creating node: {str(e)}"
     except Exception as e:
-        logger.error(f"Unexpected error in create_node tool: {str(e)}", exc_info=True)
+        logger.error(f"Unexpected error in houdini_create_node tool: {str(e)}", exc_info=True)
         return f"Server Error creating node: {str(e)}"
 
 @mcp.tool()
-def execute_houdini_code(ctx: Context, code: str) -> str:
+def houdini_execute_code(ctx: Context, code: str) -> str:
     """
     Execute arbitrary Python code in Houdini's environment.
     Returns status and any stdout/stderr generated by the code.
@@ -627,27 +648,27 @@ def execute_houdini_code(ctx: Context, code: str) -> str:
 
             output_message = "Code executed successfully."
             if stdout:
-                output_message += f"\\n--- Stdout ---\\n{stdout}"
+                output_message += f"\n--- Stdout ---\n{stdout}"
             if stderr:
-                output_message += f"\\n--- Stderr ---\\n{stderr}"
+                output_message += f"\n--- Stderr ---\n{stderr}"
             return output_message
         else:
             # Unexpected success response format or executed flag missing/false
-            logger.warning(f"execute_houdini_code received success status but unexpected result format: {response}")
+            logger.warning(f"houdini_execute_code received success status but unexpected result format: {response}")
             return f"Execution status unclear from Houdini response: {json.dumps(response)}"
 
     except ConnectionError as e:
          return f"Connection Error executing code: {str(e)}"
     except Exception as e:
         # Errors during communication or parsing in this script
-        logger.error(f"Unexpected error in execute_houdini_code tool: {str(e)}", exc_info=True)
+        logger.error(f"Unexpected error in houdini_execute_code tool: {str(e)}", exc_info=True)
         return f"Server Error executing code: {str(e)}"
 
 # -------------------------------------------------------------------
 # NEW rendering Tools
 # -------------------------------------------------------------------
 @mcp.tool()
-def render_single_view(ctx: Context,
+def houdini_render_single_view(ctx: Context,
                        orthographic: bool = False,
                        rotation: List[float] = [0, 90, 0],
                        render_path: str = "C:/temp/",
@@ -672,11 +693,11 @@ def render_single_view(ctx: Context,
 
         return response.get("result", "Render completed but no output path returned.")
     except Exception as e:
-        logger.error(f"render_single_view failed: {e}", exc_info=True)
+        logger.error(f"houdini_render_single_view failed: {e}", exc_info=True)
         return f"Render failed: {str(e)}"
 
 @mcp.tool()
-def render_quad_views(ctx: Context,
+def houdini_render_quad_views(ctx: Context,
                       render_path: str = "C:/temp/",
                       render_engine: str = "opengl",
                       karma_engine: str = "cpu") -> str:
@@ -697,11 +718,11 @@ def render_quad_views(ctx: Context,
 
         return response.get("result", "Render completed but no output returned.")
     except Exception as e:
-        logger.error(f"render_quad_views failed: {e}", exc_info=True)
+        logger.error(f"houdini_render_quad_views failed: {e}", exc_info=True)
         return f"Render failed: {str(e)}"
 
 @mcp.tool()
-def render_specific_camera(ctx: Context,
+def houdini_render_specific_camera(ctx: Context,
                            camera_path: str,
                            render_path: str = "C:/temp/",
                            render_engine: str = "opengl",
@@ -724,7 +745,7 @@ def render_specific_camera(ctx: Context,
 
         return response.get("result", "Render completed but no output path returned.")
     except Exception as e:
-        logger.error(f"render_specific_camera failed: {e}", exc_info=True)
+        logger.error(f"houdini_render_specific_camera failed: {e}", exc_info=True)
         return f"Render failed: {str(e)}"
 
 # -------------------------------------------------------------------
@@ -732,7 +753,7 @@ def render_specific_camera(ctx: Context,
 # -------------------------------------------------------------------
 
 @mcp.tool()
-def opus_get_model_names(ctx: Context) -> List[str]:
+def houdini_opus_get_model_names(ctx: Context) -> List[str]:
     """
     Returns a list of available OPUS component/structure names.
     """
@@ -740,7 +761,7 @@ def opus_get_model_names(ctx: Context) -> List[str]:
     return get_all_component_names()
 
 @mcp.tool()
-def opus_get_model_params_schema(ctx: Context, structure: str) -> dict:
+def houdini_opus_get_model_params_schema(ctx: Context, structure: str) -> dict:
     """
     Retrieves the parameter schema or format instructions for a given OPUS model structure.
     Returns a dictionary, which might contain 'result' (JSON schema) or 'result_format_instructions' (string).
@@ -752,7 +773,7 @@ def opus_get_model_params_schema(ctx: Context, structure: str) -> dict:
     return get_formatted_opus_params(structure)
 
 @mcp.tool()
-def opus_create_model(ctx: Context, structure: str, parameters: Dict[str, Any], count: int = 1) -> dict:
+def houdini_opus_create_model(ctx: Context, structure: str, parameters: Dict[str, Any], count: int = 1) -> dict:
     """
     Starts a batch job to create one or more 3D models using the OPUS API.
     Requires the model structure name and a dictionary of parameters.
@@ -769,7 +790,7 @@ def opus_create_model(ctx: Context, structure: str, parameters: Dict[str, Any], 
     return create_opus_component(structure, parameters, count)
 
 @mcp.tool()
-def opus_variate_model(ctx: Context, result_id: str, count: int = 12) -> dict:
+def houdini_opus_variate_model(ctx: Context, result_id: str, count: int = 12) -> dict:
     """
     Starts a batch job to create variations of an existing OPUS model result.
     Requires the result_id of the base model.
@@ -788,10 +809,10 @@ def opus_variate_model(ctx: Context, result_id: str, count: int = 12) -> dict:
 # -------------------------------------------------------------------
 
 @mcp.tool()
-def opus_check_job_status(ctx: Context, batch_id: str) -> dict:
+def houdini_opus_check_job_status(ctx: Context, batch_id: str) -> dict:
     """
     Checks the status of an OPUS batch job directly via the API.
-    Requires the batch_id returned by opus_create_model or opus_variate_model.
+    Requires the batch_id returned by houdini_opus_create_model or houdini_opus_variate_model.
     Returns the JSON response from the OPUS API, including status and potential download URLs, or an error dictionary.
     """
     if not batch_id:
@@ -802,10 +823,10 @@ def opus_check_job_status(ctx: Context, batch_id: str) -> dict:
     return result # Return the dictionary (contains result or error)
 
 @mcp.tool()
-def opus_import_model_url(ctx: Context, download_url: str, node_name: str = None) -> str:
+def houdini_opus_import_model_url(ctx: Context, download_url: str, node_name: str = None) -> str:
     """
     Asks Houdini to download a model (zip containing USD) from a URL and import it into the scene.
-    Requires the download URL (likely obtained from opus_check_job_status).
+    Requires the download URL (likely obtained from houdini_opus_check_job_status).
     Optionally specify a base name for the new container node.
     (Houdini needs a corresponding 'import_opus_url' command handler)
     """
@@ -840,7 +861,7 @@ def opus_import_model_url(ctx: Context, download_url: str, node_name: str = None
     except ConnectionError as e:
          return f"Connection Error importing model: {str(e)}"
     except Exception as e:
-        logger.error(f"Unexpected error in opus_import_model_url tool: {str(e)}", exc_info=True)
+        logger.error(f"Unexpected error in houdini_opus_import_model_url tool: {str(e)}", exc_info=True)
         return f"Server Error importing model: {str(e)}"
 
 # --- Add get_opus_job_result helper (Updated for RapidAPI) --- 
@@ -884,19 +905,378 @@ def get_opus_job_result(batch_job_id: str) -> dict:
 # --- End get_opus_job_result helper ---
 
 
-# ... (rest of existing code, main function etc) ...
+# -------------------------------------------------------------------
+# Typed node + HDA + persistence tools
+# Added 2026-04-26 on don/fixes branch.
+#
+# These wrap server-side handlers in `server.py` (`node_*`, `hda_*`,
+# `save_hip`, `load_hip`, `geometry_stats`, `viewport_frame_node`) as
+# typed MCP tools so HDA-authoring sessions don't have to round-trip
+# every parm change through `houdini_execute_code`. Design rationale
+# in houdini-kb card 43; introspection patterns in card 35.
+# -------------------------------------------------------------------
+
+def _wrap_response(response, tool_name):
+    """Common response handling: extract result on success, format error on failure."""
+    if response.get("status") == "error":
+        origin = response.get('origin', 'houdini')
+        return f"Error ({origin}) in {tool_name}: {response.get('message', 'Unknown error')}"
+    return json.dumps(response.get("result", {}), indent=2)
+
+
+@mcp.tool()
+def houdini_node_set_parm(ctx: Context, path: str, name: str, value: Any) -> str:
+    """
+    Set a single parameter on a node. Returns a JSON dict reporting old + new value.
+
+    Args:
+        path: full node path, e.g. "/obj/geo1/box1"
+        name: parameter name, e.g. "sizex"
+        value: int / float / str / list-of-3-floats (auto-handled by Houdini's parm.set)
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("node_set_parm", {"path": path, "name": name, "value": value})
+        return _wrap_response(response, "node_set_parm")
+    except ConnectionError as e:
+        return f"Connection Error in node_set_parm: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_set_parm: {str(e)}", exc_info=True)
+        return f"Server Error in node_set_parm: {str(e)}"
+
+
+@mcp.tool()
+def houdini_node_set_parms(ctx: Context, path: str, parms: Dict[str, Any]) -> str:
+    """
+    Set many parameters on a node in one call. Returns a JSON dict reporting
+    each set parameter's old + new value, plus a 'missing' list for names
+    that didn't resolve to a real parameter.
+
+    Args:
+        path: full node path
+        parms: dict mapping parameter names to values
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("node_set_parms", {"path": path, "parms": parms})
+        return _wrap_response(response, "node_set_parms")
+    except ConnectionError as e:
+        return f"Connection Error in node_set_parms: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_set_parms: {str(e)}", exc_info=True)
+        return f"Server Error in node_set_parms: {str(e)}"
+
+
+@mcp.tool()
+def houdini_node_get_parms(ctx: Context, path: str, names: List[str] = None) -> str:
+    """
+    Read parameter values from a node. If names is None or empty, reads
+    every parameter. Returns a JSON dict mapping name to {value, label, type}.
+
+    Args:
+        path: full node path
+        names: optional list of specific parameter names to read
+    """
+    try:
+        conn = get_houdini_connection()
+        params = {"path": path}
+        if names:
+            params["names"] = names
+        response = conn.send_command("node_get_parms", params)
+        return _wrap_response(response, "node_get_parms")
+    except ConnectionError as e:
+        return f"Connection Error in node_get_parms: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_get_parms: {str(e)}", exc_info=True)
+        return f"Server Error in node_get_parms: {str(e)}"
+
+
+@mcp.tool()
+def houdini_node_connect(ctx: Context, from_path: str, to_path: str,
+                         from_output: int = 0, to_input: int = 0) -> str:
+    """
+    Wire two nodes together. The output of `from_path` feeds an input of `to_path`.
+
+    Args:
+        from_path: source node path
+        to_path: destination node path
+        from_output: output index on the source (default 0)
+        to_input: input index on the destination (default 0)
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("node_connect", {
+            "from_path": from_path,
+            "to_path": to_path,
+            "from_output": from_output,
+            "to_input": to_input,
+        })
+        return _wrap_response(response, "node_connect")
+    except ConnectionError as e:
+        return f"Connection Error in node_connect: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_connect: {str(e)}", exc_info=True)
+        return f"Server Error in node_connect: {str(e)}"
+
+
+@mcp.tool()
+def houdini_node_list(ctx: Context, parent_path: str = "/obj", depth: int = 1) -> str:
+    """
+    List children of a node. depth=1 is shallow (immediate children only);
+    higher depths recurse into subnetworks.
+
+    Args:
+        parent_path: parent node path (default "/obj")
+        depth: recursion depth (default 1)
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("node_list", {"parent_path": parent_path, "depth": depth})
+        return _wrap_response(response, "node_list")
+    except ConnectionError as e:
+        return f"Connection Error in node_list: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_list: {str(e)}", exc_info=True)
+        return f"Server Error in node_list: {str(e)}"
+
+
+@mcp.tool()
+def houdini_node_delete(ctx: Context, path: str) -> str:
+    """
+    Delete a node from the scene.
+
+    Args:
+        path: full node path
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("node_delete", {"path": path})
+        return _wrap_response(response, "node_delete")
+    except ConnectionError as e:
+        return f"Connection Error in node_delete: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_node_delete: {str(e)}", exc_info=True)
+        return f"Server Error in node_delete: {str(e)}"
+
+
+@mcp.tool()
+def houdini_save_hip(ctx: Context, path: str = None) -> str:
+    """
+    Save the current scene. If `path` is None, saves to the existing path.
+    Houdini Indie license forces .hipnc extension.
+
+    Args:
+        path: optional explicit save path; supports $HIP-style expansion
+    """
+    try:
+        conn = get_houdini_connection()
+        params = {}
+        if path:
+            params["path"] = path
+        response = conn.send_command("save_hip", params)
+        return _wrap_response(response, "save_hip")
+    except ConnectionError as e:
+        return f"Connection Error in save_hip: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_save_hip: {str(e)}", exc_info=True)
+        return f"Server Error in save_hip: {str(e)}"
+
+
+@mcp.tool()
+def houdini_load_hip(ctx: Context, path: str) -> str:
+    """
+    Load a .hip / .hipnc file into the running Houdini.
+
+    Args:
+        path: file path; supports $HIP-style expansion
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("load_hip", {"path": path})
+        return _wrap_response(response, "load_hip")
+    except ConnectionError as e:
+        return f"Connection Error in load_hip: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_load_hip: {str(e)}", exc_info=True)
+        return f"Server Error in load_hip: {str(e)}"
+
+
+@mcp.tool()
+def houdini_geometry_stats(ctx: Context, node_path: str) -> str:
+    """
+    Cook a SOP and return point/prim/vertex counts, attribute and group lists,
+    plus any cook errors/warnings. Forces a cook.
+
+    Args:
+        node_path: SOP node path
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("geometry_stats", {"node_path": node_path})
+        return _wrap_response(response, "geometry_stats")
+    except ConnectionError as e:
+        return f"Connection Error in geometry_stats: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_geometry_stats: {str(e)}", exc_info=True)
+        return f"Server Error in geometry_stats: {str(e)}"
+
+
+@mcp.tool()
+def houdini_hda_create_from_subnet(
+    ctx: Context,
+    node_path: str,
+    library_path: str,
+    name: str,
+    namespace: str = None,
+    version: str = "1.0",
+    label: str = None,
+    min_inputs: int = 0,
+    max_inputs: int = 4,
+) -> str:
+    """
+    Promote a subnet to an HDA (Houdini Digital Asset). Internal type name is
+    `<namespace>::<name>::<version>` if namespace given, else `<name>::<version>`.
+    Indie license forces .hdanc extension on library_path.
+
+    Args:
+        node_path: path to the subnet to promote
+        library_path: where to write the HDA library file (e.g. "$HIP/hdas/foo.hdanc")
+        name: asset basename
+        namespace: optional namespace (e.g. "shane", "acme")
+        version: version string (default "1.0")
+        label: human-friendly label (default: title-cased name)
+        min_inputs: minimum input count (default 0)
+        max_inputs: maximum input count (default 4)
+    """
+    try:
+        conn = get_houdini_connection()
+        params = {
+            "node_path": node_path,
+            "library_path": library_path,
+            "name": name,
+            "version": version,
+            "min_inputs": min_inputs,
+            "max_inputs": max_inputs,
+        }
+        if namespace:
+            params["namespace"] = namespace
+        if label:
+            params["label"] = label
+        response = conn.send_command("hda_create_from_subnet", params)
+        return _wrap_response(response, "hda_create_from_subnet")
+    except ConnectionError as e:
+        return f"Connection Error in hda_create_from_subnet: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_hda_create_from_subnet: {str(e)}", exc_info=True)
+        return f"Server Error in hda_create_from_subnet: {str(e)}"
+
+
+@mcp.tool()
+def houdini_hda_save(ctx: Context, node_path: str) -> str:
+    """
+    Save an HDA instance's current definition back to its library file on disk.
+    Required after modifying the HDA's internal network or parameter interface.
+
+    Args:
+        node_path: path to an HDA instance
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("hda_save", {"node_path": node_path})
+        return _wrap_response(response, "hda_save")
+    except ConnectionError as e:
+        return f"Connection Error in hda_save: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_hda_save: {str(e)}", exc_info=True)
+        return f"Server Error in hda_save: {str(e)}"
+
+
+@mcp.tool()
+def houdini_hda_install(ctx: Context, library_path: str) -> str:
+    """
+    Install an HDA library file into the current Houdini session, making its
+    node types available in the Tab menu and via createNode().
+
+    Args:
+        library_path: path to .hda / .hdanc / .hdalc file
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("hda_install", {"library_path": library_path})
+        return _wrap_response(response, "hda_install")
+    except ConnectionError as e:
+        return f"Connection Error in hda_install: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_hda_install: {str(e)}", exc_info=True)
+        return f"Server Error in hda_install: {str(e)}"
+
+
+@mcp.tool()
+def houdini_hda_inspect(ctx: Context, library_path: str, include_parms: bool = True) -> str:
+    """
+    Read an HDA library's definitions without installing. Returns each
+    definition's name, category, version, input bounds, parameter interface
+    tree (when include_parms=True), and section names.
+
+    Use after authoring an HDA to validate the result matches the spec
+    (round-trip pattern from card 35).
+
+    Args:
+        library_path: path to .hda / .hdanc / .hdalc file
+        include_parms: include the full parm template tree (default True)
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("hda_inspect", {
+            "library_path": library_path,
+            "include_parms": include_parms,
+        })
+        return _wrap_response(response, "hda_inspect")
+    except ConnectionError as e:
+        return f"Connection Error in hda_inspect: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_hda_inspect: {str(e)}", exc_info=True)
+        return f"Server Error in hda_inspect: {str(e)}"
+
+
+@mcp.tool()
+def houdini_viewport_frame_node(ctx: Context, node_path: str) -> str:
+    """
+    Frame the Scene Viewer viewport on a node's geometry. Useful before
+    calling a render tool to take a previewing screenshot.
+
+    Args:
+        node_path: SOP / OBJ node path
+    """
+    try:
+        conn = get_houdini_connection()
+        response = conn.send_command("viewport_frame_node", {"node_path": node_path})
+        return _wrap_response(response, "viewport_frame_node")
+    except ConnectionError as e:
+        return f"Connection Error in viewport_frame_node: {str(e)}"
+    except Exception as e:
+        logger.error(f"Unexpected error in houdini_viewport_frame_node: {str(e)}", exc_info=True)
+        return f"Server Error in viewport_frame_node: {str(e)}"
 
 
 def main():
     """Run the MCP server on stdio."""
-    # Check necessary RapidAPI variables are set before running
+    # RapidAPI env vars are only required for the OPUS-related tools
+    # (houdini_opus_*). The core Houdini bridge tools
+    # (houdini_execute_code, houdini_get_scene_info, houdini_create_node, etc.) do not
+    # need them. Don't hard-fail at startup just because a RapidAPI key
+    # is missing — degrade gracefully and let OPUS tools fail at call
+    # time if invoked. (don/fixes patch — see houdini-kb/reference/known-bugs.md)
     if not RAPIDAPI_HOST_URL or not RAPIDAPI_HOST or not RAPIDAPI_KEY:
-         logger.critical("RAPIDAPI_HOST_URL, RAPIDAPI_HOST, and RAPIDAPI_KEY environment variables are not set. Please configure urls.env.")
-         logger.critical("Server will not start.")
-         sys.exit(1) # Exit if critical configuration is missing
-         
-    logger.info(f"Using RapidAPI Host URL: {RAPIDAPI_HOST_URL}")
-    logger.info(f"Using RapidAPI Host Header: {RAPIDAPI_HOST}")
+        logger.warning(
+            "RAPIDAPI_HOST_URL / RAPIDAPI_HOST / RAPIDAPI_KEY env vars not set; "
+            "OPUS-backed tools will fail at call time. Core Houdini bridge tools "
+            "remain functional."
+        )
+    else:
+        logger.info(f"Using RapidAPI Host URL: {RAPIDAPI_HOST_URL}")
+        logger.info(f"Using RapidAPI Host Header: {RAPIDAPI_HOST}")
+
     logger.info(f"Langchain available: {LANGCHAIN_AVAILABLE}")
     mcp.run()
 
